@@ -1,0 +1,70 @@
+name: 自动更新视频源
+
+on:
+  schedule:
+    # GitHub Actions 使用 UTC；对应北京时间每天 08:00、14:00、20:00
+    - cron: "0 0,6,12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-update-video-sources
+  cancel-in-progress: false
+
+jobs:
+  update-sources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出更新仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 检索、评分并生成 sources.json
+        id: update
+        run: |
+          python update_sources.py \
+            --previous sources.json \
+            --output sources.json \
+            --report reports/source-report.md \
+            --json-report reports/source-report.json
+          if git diff --quiet -- sources.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 上传本次优选报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-report
+          path: reports/
+          if-no-files-found: ignore
+
+      - name: 更新最新 Release 的 sources.json
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          test -n "$tag"
+          gh release upload "$tag" sources.json --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: 提交新的 sources.json 以便追溯
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sources.json
+          git commit -m "chore: auto-update video sources"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
