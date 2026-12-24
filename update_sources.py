@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""LibreTV 云端片源自动优选脚本。
+
+流程：
+1. 读取当前 sources.json（作为保底候选）、公开候选订阅和手工候选；
+2. 逐个探测 Apple CMS 接口：列表可用、关键词搜索可用、响应速度、最近内容占比、
+   可播放地址占比、画质标识占比、目录规模；
+3. 按指纹去掉同一后端镜像，按分数选出前 N 个源；
+4. 生成与 LibreTV 1.4.3 CloudSourcesManager 完全兼容的 sources.json；
+5. 结果不足 MIN_SOURCES 时拒绝覆盖旧文件，避免把可用清单覆盖坏。
+
+仅依赖 Python 标准库，可直接在 GitHub Actions 中运行。
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import ipaddress
+import json
+import math
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+DEFAULT_CANDIDATE_FEEDS = [
+    "https://raw.githubusercontent.com/haojun19980728-prog/libretv-source-list/main/libretv-sources.json",
+]
+DEFAULT_LIMIT = 18
+DEFAULT_MIN_SOURCES = 8
+MAX_BODY_BYTES = 512 * 1024
+MAX_FEED_BYTES = 1024 * 1024
+DEFAULT_TIMEOUT = 10.0
+SEARCH_KEYWORDS = ("爱", "的")
+CHINA_TZ = dt.timezone(dt.timedelta(hours=8))
+USER_AGENT = "LibreTV-SourceUpdater/1.0 (+https://github.com/YDisease/libretv-updates)"
+QUALITY_RE = re.compile(r"4K|2160|蓝光|1080|超清|原画|高清|HDR|HD", re.I)
+YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
+
+
+class CandidateError(ValueError):
+    pass
+
+
+@dataclass
+class Candidate:
+    name: str
+    url: str
+    is_adult: bool = False
+    source: str = ""
+
+
+@dataclass
+class ProbeResult:
+    name: str
+    url: str
+    ok: bool = False
+    score: float = 0.0
+    latency: float = 0.0
+    total: int = 0
+    listed: int = 0
+    search_count: int = 0
+    fresh_ratio: float = 0.0
+    playable_ratio: float = 0.0
+    quality_ratio: float = 0.0
+    https: bool = False
+    in_previous: bool = False
+    previous_rank: int = 9999
+    fingerprint: str = ""
+    error: str = ""
+
+
+def allow_private_dns_for_local_proxy() -> bool:
+    """仅用于本机代理环境测试；GitHub Actions 中默认保持严格公网校验。"""
+    return os.environ.get("ALLOW_PRIVATE_DNS", "").strip().lower() in ("1", "true", "yes")
+
+
+def now_china() -> dt.datetime:
+    return dt.datetime.now(CHINA_TZ)
+
+
+def clean_name(raw_name: Any, url: str) -> str:
+    name = str(raw_name or "").strip()
+    name = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", name)
+    name = re.sub(r"\s+", " ", name).strip(" -_")
+    if not name:
+        name = urllib.parse.urlparse(url).hostname or "未命名源"
+    return name[:40]
+
+
+def normalize_url(raw_url: Any) -> str:
+    raw = str(raw_url or "").strip()
+    if not raw:
+        raise CandidateError("空 URL")
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise CandidateError("仅支持 http/https 公网 URL")
+    if parsed.username or parsed.password:
+        raise CandidateError("URL 不允许包含账号密码")
+    if parsed.query or parsed.fragment:
+        # LibreTV 会自行拼接 ?ac=videolist...，带查询参数的地址容易拼接错误。
+        raise CandidateError("忽略带查询参数的候选 URL")
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith(".local"):
+        raise CandidateError("拒绝本机地址")
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and not literal_ip.is_global and not allow_private_dns_for_local_proxy():
+        raise CandidateError("拒绝内网/保留地址")
+    port = parsed.port
+    if port is not None and port not in (80, 443):
+        raise CandidateError("仅允许 80/443 端口")
+    path = parsed.path.rstrip("/") or "/"
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc.lower(), path, "", "", ""))
+
+
+def validate_public_url(url: str) -> urllib.parse.ParseResult:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise CandidateError("非法的 http/https URL")
+    if parsed.username or parsed.password:
+        raise CandidateError("URL 不允许包含账号密码")
+    if parsed.port is not None and parsed.port not in (80, 443):
+        raise CandidateError("仅允许 80/443 端口")
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith(".local"):
+        raise CandidateError("拒绝本机地址")
+    if allow_private_dns_for_local_proxy():
+        return parsed
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise CandidateError(f"域名解析失败: {host}") from exc
+    if not infos:
+        raise CandidateError(f"域名无解析结果: {host}")
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0])
+        if (
+            not addr.is_global
+            or addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        ):
+            raise CandidateError("拒绝内网/保留地址")
+    return parsed
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        absolute = urllib.parse.urljoin(req.full_url, newurl)
+        validate_public_url(absolute)
+        return super().redirect_request(req, fp, code, msg, headers, absolute)
+
+
+def http_get_bytes(url: str, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = MAX_BODY_BYTES) -> tuple[bytes, str]:
+    validate_public_url(url)
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json,text/plain,*/*",
+        },
+    )
+    opener = urllib.request.build_opener(SafeRedirectHandler())
+    with opener.open(request, timeout=timeout) as response:
+        final_url = response.geturl()
+        validate_public_url(final_url)
+        if response.status < 200 or response.status >= 300:
+            raise OSError(f"HTTP {response.status}")
+        body = response.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise OSError("响应体过大")
+        return body, final_url
+
+
+def fetch_json(url: str, timeout: float = DEFAULT_TIMEOUT, attempts: int = 2, max_bytes: int = MAX_BODY_BYTES) -> Any:
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            body, _ = http_get_bytes(url, timeout=timeout, max_bytes=max_bytes)
+            return json.loads(body.decode("utf-8-sig", "replace"))
+        except Exception as exc:  # noqa: BLE001 - 需要汇总网络错误到候选结果
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.8)
+    assert last_error is not None
+    raise last_error
+
+
+def build_cms_url(base_url: str, **params: Any) -> str:
+    sep = "&" if "?" in base_url else "?"
+    return base_url + sep + urllib.parse.urlencode(params)
+
+
+def extract_sources(data: Any, source_label: str) -> list[Candidate]:
+    """兼容 JSON 数组、{sources:[...]}、{key:{api,name}} 三种常见格式。"""
+    items: list[Any] = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("sources"), list):
+            items = data["sources"]
+        else:
+            for key, value in data.items():
+                if isinstance(value, dict):
+                    merged = dict(value)
+                    merged.setdefault("name", key)
+                    items.append(merged)
+
+    out: list[Candidate] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_url = item.get("url") or item.get("api")
+        if not raw_url:
+            continue
+        try:
+            url = normalize_url(raw_url)
+        except CandidateError:
+            continue
+        out.append(
+            Candidate(
+                name=clean_name(item.get("name"), url),
+                url=url,
+                is_adult=bool(item.get("isAdult", False)),
+                source=source_label,
+            )
+        )
+    return out
+
+
+def load_previous(path: Path) -> list[Candidate]:
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"警告: 读取现有清单失败 {path}: {exc}", file=sys.stderr)
+        return []
+    return extract_sources(data, "现有 sources.json")
+
+
+def load_config(path: Path) -> tuple[list[str], list[Candidate]]:
+    feeds = list(DEFAULT_CANDIDATE_FEEDS)
+    manual: list[Candidate] = []
+    if not path.is_file():
+        return feeds, manual
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"警告: 读取配置文件失败 {path}: {exc}", file=sys.stderr)
+        return feeds, manual
+    configured_feeds = data.get("candidate_feeds") if isinstance(data, dict) else None
+    if isinstance(configured_feeds, list):
+        feeds = [str(x).strip() for x in configured_feeds if str(x).strip()]
+    manual = extract_sources(data.get("manual_sources", []) if isinstance(data, dict) else [], "config 手工候选")
+    return feeds, manual
+
+
+def collect_candidates(
+    previous_path: Path,
+    config_path: Path,
+    extra_sources_path: Path | None,
+    extra_feeds: Iterable[str],
+) -> tuple[list[Candidate], list[str]]:
+    candidates: list[Candidate] = []
+    warnings: list[str] = []
+
+    candidates.extend(load_previous(previous_path))
+
+    feeds, manual = load_config(config_path)
+    for raw in extra_feeds:
+        value = str(raw).strip()
+        if value and value not in feeds:
+            feeds.append(value)
+    candidates.extend(manual)
+
+    if extra_sources_path and extra_sources_path.is_file():
+        try:
+            extra_data = json.loads(extra_sources_path.read_text(encoding="utf-8-sig"))
+            candidates.extend(extract_sources(extra_data, "手工候选"))
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"读取手工候选失败: {exc}")
+
+    for feed in feeds:
+        try:
+            validate_public_url(feed)
+            data = fetch_json(feed, timeout=20.0, attempts=2, max_bytes=MAX_FEED_BYTES)
+            feed_sources = extract_sources(data, "候选订阅")
+            candidates.extend(feed_sources)
+            print(f"候选订阅成功: {feed} -> {len(feed_sources)} 条")
+        except Exception as exc:  # noqa: BLE001
+            warning = f"候选订阅失败: {feed} ({type(exc).__name__}: {str(exc)[:100]})"
+            warnings.append(warning)
+            print("警告:", warning, file=sys.stderr)
+
+    # URL 去重，保留第一次出现的名称（现有清单优先，名称更稳定）。
+    deduped: list[Candidate] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = candidate.url.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(candidate)
+    return deduped, warnings
+
+
+def parse_int(value: Any) -> int:
+    try:
+        return int(float(str(value).strip()))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def item_year(item: dict[str, Any]) -> int:
+    for key in ("vod_year", "vod_pubdate", "vod_time"):
+        value = item.get(key)
+        if value is None:
+            continue
+        match = YEAR_RE.search(str(value))
+        if match:
+            year = int(match.group(1))
+            if 1950 <= year <= 2100:
+                return year
+    return 0
+
+
+def quality_label(item: dict[str, Any]) -> bool:
+    text = f"{item.get('vod_remarks') or ''} {item.get('vod_name') or ''}"
+    return bool(QUALITY_RE.search(text))
+
+
+def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None) -> ProbeResult:
+    result = ProbeResult(
+        name=candidate.name,
+        url=candidate.url,
+        https=candidate.url.startswith("https://"),
+        in_previous=previous_rank is not None,
+        previous_rank=previous_rank if previous_rank is not None else 9999,
+    )
+    if candidate.is_adult:
+        result.error = "候选标记为成人源，跳过"
+        return result
+    started = time.monotonic()
+    try:
+        list_data = fetch_json(build_cms_url(candidate.url, ac="videolist", pg=1), timeout=timeout, attempts=2)
+        result.latency = round(time.monotonic() - started, 2)
+        items = list_data.get("list") if isinstance(list_data, dict) else None
+        if not isinstance(items, list) or len(items) < 5:
+            result.error = "列表接口返回的有效影片少于 5 条"
+            return result
+
+        valid_items = [item for item in items if isinstance(item, dict)]
+        if len(valid_items) < 5:
+            result.error = "列表项格式无效"
+            return result
+
+        current_year = now_china().year
+        fresh = 0
+        playable = 0
+        quality = 0
+        for item in valid_items:
+            year = item_year(item)
+            if year in (current_year, current_year - 1):
+                fresh += 1
+            play_url = str(item.get("vod_play_url") or "")
+            if "http://" in play_url or "https://" in play_url or ".m3u8" in play_url:
+                playable += 1
+            if quality_label(item):
+                quality += 1
+
+        result.listed = len(valid_items)
+        result.total = parse_int(list_data.get("total")) or len(valid_items)
+        result.fresh_ratio = fresh / len(valid_items)
+        result.playable_ratio = playable / len(valid_items)
+        result.quality_ratio = quality / len(valid_items)
+        names = [str(item.get("vod_name") or "").strip() for item in valid_items[:10]]
+        names = [name for name in names if name]
+        result.fingerprint = f"{result.total // 50}:" + "|".join(sorted(names))
+
+        # 再验证一次真正的关键词搜索，避免“列表正常但搜不到片”的源。
+        search_count = 0
+        search_error = ""
+        for keyword in SEARCH_KEYWORDS:
+            try:
+                search_data = fetch_json(
+                    build_cms_url(candidate.url, ac="videolist", wd=keyword),
+                    timeout=timeout,
+                    attempts=2,
+                )
+                search_items = search_data.get("list") if isinstance(search_data, dict) else None
+                if isinstance(search_items, list):
+                    search_count = max(search_count, len(search_items))
+                    if search_count > 0:
+                        break
+            except Exception as exc:  # noqa: BLE001
+                search_error = f"{type(exc).__name__}: {str(exc)[:80]}"
+        result.search_count = search_count
+        if search_count <= 0:
+            result.error = "关键词搜索无结果" + (f"（{search_error}）" if search_error else "")
+            return result
+
+        score = 30.0
+        score += 15.0 * min(1.0, search_count / 10.0)
+        score += 20.0 * result.fresh_ratio
+        score += 10.0 * min(1.0, math.log10(max(result.total, 10)) / 5.0)
+        score += 10.0 * result.playable_ratio
+        score += 10.0 * result.quality_ratio
+        score += 5.0 * max(0.0, 1.0 - min(result.latency, 8.0) / 8.0)
+        if result.https:
+            score += 1.0
+        result.score = round(min(100.0, score), 1)
+        result.ok = True
+        return result
+    except Exception as exc:  # noqa: BLE001
+        result.latency = round(time.monotonic() - started, 2)
+        result.error = f"{type(exc).__name__}: {str(exc)[:100]}"
+        return result
+
+
+def site_key(url: str) -> str:
+    """把同一站点的不同接口路径归为一组，避免同一后端重复占坑。"""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    parts = [part for part in host.split(".") if part]
+    if len(parts) >= 3 and parts[-2] in {"com", "net", "org", "gov", "edu", "co"} and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host
+
+
+def best_result(group: list[ProbeResult]) -> ProbeResult:
+    return min(
+        group,
+        key=lambda r: (
+            r.previous_rank,
+            -r.score,
+            not r.https,
+            r.latency,
+            r.name,
+        ),
+    )
+
+
+def choose_sources(results: list[ProbeResult], limit: int) -> list[ProbeResult]:
+    ok_results = [r for r in results if r.ok]
+
+    # 第一层：按内容指纹去重，同一后端的镜像只留一条。
+    by_fingerprint: dict[str, list[ProbeResult]] = {}
+    for result in ok_results:
+        by_fingerprint.setdefault(result.fingerprint, []).append(result)
+    fingerprint_best = [best_result(group) for group in by_fingerprint.values()]
+
+    # 第二层：同一站点的不同接口路径只留一条。
+    by_site: dict[str, list[ProbeResult]] = {}
+    for result in fingerprint_best:
+        by_site.setdefault(site_key(result.url), []).append(result)
+    unique = [best_result(group) for group in by_site.values()]
+
+    unique.sort(key=lambda r: (-r.score, not r.https, r.latency, r.name))
+    selected: list[ProbeResult] = []
+    seen_names: set[str] = set()
+    for result in unique:
+        name_key = result.name.lower()
+        if name_key in seen_names:
+            continue
+        seen_names.add(name_key)
+        selected.append(result)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def build_output(selected: list[ProbeResult], previous: list[Candidate]) -> list[dict[str, Any]]:
+    previous_names = {candidate.url.lower(): candidate.name for candidate in previous}
+    output: list[dict[str, Any]] = []
+    for result in selected:
+        output.append(
+            {
+                "name": previous_names.get(result.url.lower(), result.name)[:40],
+                "url": result.url,
+                "isAdult": False,
+            }
+        )
+    return output
+
+
+def validate_output(output: list[dict[str, Any]]) -> None:
+    if not output:
+        raise ValueError("输出清单为空")
+    seen: set[str] = set()
+    for item in output:
+        name = str(item.get("name", "")).strip()
+        url = str(item.get("url", "")).strip()
+        if not name or len(name) > 40:
+            raise ValueError(f"片源名称不合法: {name!r}")
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise ValueError(f"片源 URL 不合法: {url!r}")
+        if url.lower() in seen:
+            raise ValueError(f"片源 URL 重复: {url}")
+        seen.add(url.lower())
+
+
+def format_percent(value: float) -> str:
+    return f"{value * 100:.0f}%"
+
+
+def build_report(
+    selected: list[ProbeResult],
+    all_results: list[ProbeResult],
+    candidates: list[Candidate],
+    warnings: list[str],
+    limit: int,
+    min_sources: int,
+) -> str:
+    timestamp = now_china().strftime("%Y-%m-%d %H:%M:%S %Z")
+    lines = [
+        "# LibreTV 片源自动优选报告",
+        "",
+        f"- 检查时间：{timestamp}",
+        f"- 候选数量：{len(candidates)}",
+        f"- 探测通过：{sum(1 for r in all_results if r.ok)}",
+        f"- 最终选中：{len(selected)} / 上限 {limit}",
+        f"- 最少要求：{min_sources}",
+        "",
+    ]
+    if warnings:
+        lines.extend(["## 候选订阅警告", ""])
+        lines.extend(f"- {warning}" for warning in warnings)
+        lines.append("")
+
+    lines.extend(
+        [
+            "## 入选片源",
+            "",
+            "| 排名 | 名称 | 评分 | 延迟 | 目录量 | 搜索命中 | 近两年占比 | 可播放率 | 画质标识 | HTTPS |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ]
+    )
+    for index, result in enumerate(selected, 1):
+        lines.append(
+            f"| {index} | {result.name} | {result.score:.1f} | {result.latency:.1f}s | "
+            f"{result.total} | {result.search_count} | {format_percent(result.fresh_ratio)} | "
+            f"{format_percent(result.playable_ratio)} | {format_percent(result.quality_ratio)} | "
+            f"{'是' if result.https else '否'} |"
+        )
+
+    rejected = [r for r in all_results if not r.ok]
+    if rejected:
+        lines.extend(["", "## 未入选候选（按错误原因）", ""])
+        for result in rejected[:15]:
+            lines.append(f"- {result.name}：{result.error or '未通过'}")
+        if len(rejected) > 15:
+            lines.append(f"- 其余 {len(rejected) - 15} 条略")
+    lines.extend(
+        [
+            "",
+            "> 评分反映接口可用性、搜索能力、更新程度和播放链接完整性，不代表内容合法性或长期稳定性。",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="更新 LibreTV 云端片源清单")
+    parser.add_argument("--previous", default="sources.json", help="现有 sources.json，作为保底候选")
+    parser.add_argument("--output", default="sources.json", help="生成的新 sources.json")
+    parser.add_argument("--config", default="config/candidate-feeds.json", help="候选订阅配置")
+    parser.add_argument("--extra-sources", default="config/extra-sources.json", help="手工候选文件")
+    parser.add_argument("--report", default="reports/source-report.md", help="Markdown 报告")
+    parser.add_argument("--json-report", default="reports/source-report.json", help="JSON 报告")
+    parser.add_argument("--limit", type=int, default=int(os.environ.get("MAX_SOURCES", DEFAULT_LIMIT)))
+    parser.add_argument("--min-sources", type=int, default=int(os.environ.get("MIN_SOURCES", DEFAULT_MIN_SOURCES)))
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    previous_path = Path(args.previous)
+    output_path = Path(args.output)
+    report_path = Path(args.report)
+    json_report_path = Path(args.json_report)
+    config_path = Path(args.config)
+    extra_sources_path = Path(args.extra_sources) if args.extra_sources else None
+    extra_feeds = [x for x in os.environ.get("EXTRA_CANDIDATE_FEEDS", "").split(",") if x.strip()]
+
+    if args.limit < 1 or args.limit > 100:
+        print("--limit 必须在 1-100 之间", file=sys.stderr)
+        return 2
+    if args.min_sources < 1 or args.min_sources > args.limit:
+        print("--min-sources 必须在 1 到 limit 之间", file=sys.stderr)
+        return 2
+
+    previous = load_previous(previous_path)
+    previous_ranks = {candidate.url.lower(): index for index, candidate in enumerate(previous)}
+    candidates, warnings = collect_candidates(previous_path, config_path, extra_sources_path, extra_feeds)
+    if not candidates:
+        print("没有可用候选，保持现有 sources.json 不变", file=sys.stderr)
+        return 2
+
+    print(f"开始探测 {len(candidates)} 条候选（并发 {args.workers}）…")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
+        results = list(
+            executor.map(
+                lambda c: probe_source(c, args.timeout, previous_ranks.get(c.url.lower())),
+                candidates,
+            )
+        )
+
+    selected = choose_sources(results, args.limit)
+    report = build_report(selected, results, candidates, warnings, args.limit, args.min_sources)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(report, encoding="utf-8")
+    json_report_path.parent.mkdir(parents=True, exist_ok=True)
+    json_report_path.write_text(
+        json.dumps(
+            {
+                "generated_at": now_china().isoformat(),
+                "candidate_count": len(candidates),
+                "selected": [asdict(item) for item in selected],
+                "results": [asdict(item) for item in results],
+                "warnings": warnings,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    print(f"探测完成：{sum(1 for r in results if r.ok)} 条通过，去重后选中 {len(selected)} 条")
+    if len(selected) < args.min_sources:
+        print(
+            f"可用片源不足 {args.min_sources} 条（仅 {len(selected)} 条），拒绝覆盖现有清单。详见 {report_path}",
+            file=sys.stderr,
+        )
+        return 2
+
+    output = build_output(selected, previous)
+    validate_output(output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_name(output_path.name + ".tmp")
+    tmp_path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(output_path)
+    print(f"已写入 {output_path}（{len(output)} 条）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
