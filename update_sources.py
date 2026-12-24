@@ -490,12 +490,13 @@ def choose_sources(results: list[ProbeResult], limit: int) -> list[ProbeResult]:
 
 
 def build_output(selected: list[ProbeResult], previous: list[Candidate]) -> list[dict[str, Any]]:
-    previous_names = {candidate.url.lower(): candidate.name for candidate in previous}
+    """以本次候选中的名称为准；上次清单中截断/过时的名称不会继续沿用。"""
+    del previous
     output: list[dict[str, Any]] = []
     for result in selected:
         output.append(
             {
-                "name": clean_name(previous_names.get(result.url.lower(), result.name), result.url)[:40],
+                "name": clean_name(result.name, result.url)[:40],
                 "url": result.url,
                 "isAdult": False,
             }
