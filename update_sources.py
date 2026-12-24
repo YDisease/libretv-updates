@@ -281,8 +281,6 @@ def collect_candidates(
     candidates: list[Candidate] = []
     warnings: list[str] = []
 
-    candidates.extend(load_previous(previous_path))
-
     feeds, manual = load_config(config_path)
     for raw in extra_feeds:
         value = str(raw).strip()
@@ -309,7 +307,11 @@ def collect_candidates(
             warnings.append(warning)
             print("警告:", warning, file=sys.stderr)
 
-    # URL 去重，保留第一次出现的名称（现有清单优先，名称更稳定）。
+    # 候选订阅的名称优先；现有清单最后加入，只补充订阅里没有的 URL。
+    # 这样上游修复了名称（例如去掉截断的括号）后，下一次自动更新能跟着修正。
+    candidates.extend(load_previous(previous_path))
+
+    # URL 去重，保留第一次出现的名称。
     deduped: list[Candidate] = []
     seen: set[str] = set()
     for candidate in candidates:
