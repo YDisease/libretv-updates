@@ -1,15 +1,5 @@
 [
   {
-    "name": "优质资源",
-    "url": "https://api.yyzy-tv.vip/inc/apijson.php",
-    "isAdult": false
-  },
-  {
-    "name": "iKun资源",
-    "url": "https://ikunzyapi.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
     "name": "魔都资源",
     "url": "https://www.mdzyapi.com/api.php/provide/vod",
     "isAdult": false
@@ -17,6 +7,11 @@
   {
     "name": "量子资源",
     "url": "https://lzzyapi.com/api.php/provide/vod",
+    "isAdult": false
+  },
+  {
+    "name": "iKun资源",
+    "url": "https://ikunzyapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
@@ -35,8 +30,8 @@
     "isAdult": false
   },
   {
-    "name": "极速资源",
-    "url": "https://jszyapi.com/api.php/provide/vod",
+    "name": "最大资源",
+    "url": "https://api.zuidapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
@@ -45,18 +40,23 @@
     "isAdult": false
   },
   {
-    "name": "最大资源",
-    "url": "https://api.zuidapi.com/api.php/provide/vod",
+    "name": "极速资源",
+    "url": "https://jszyapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
-    "name": "虎牙资源",
-    "url": "https://www.huyaapi.com/api.php/provide/vod",
+    "name": "优质资源",
+    "url": "https://api.yyzy-tv.vip/inc/apijson.php",
     "isAdult": false
   },
   {
     "name": "非凡资源（备用",
     "url": "https://ffzy5.tv/api.php/provide/vod",
+    "isAdult": false
+  },
+  {
+    "name": "虎牙资源",
+    "url": "https://www.huyaapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
