@@ -90,7 +90,7 @@ def now_china() -> dt.datetime:
 
 def clean_name(raw_name: Any, url: str) -> str:
     name = str(raw_name or "").strip()
-    name = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", name)
+    name = re.sub(r"^[^\w\u4e00-\u9fff]+", "", name)
     name = re.sub(r"\s+", " ", name).strip(" -_")
     if not name:
         name = urllib.parse.urlparse(url).hostname or "未命名源"
@@ -392,7 +392,7 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
         result.quality_ratio = quality / len(valid_items)
         names = [str(item.get("vod_name") or "").strip() for item in valid_items[:10]]
         names = [name for name in names if name]
-        result.fingerprint = f"{result.total // 50}:" + "|".join(sorted(names))
+        result.fingerprint = "|".join(sorted(names))
 
         # 再验证一次真正的关键词搜索，避免“列表正常但搜不到片”的源。
         search_count = 0
@@ -493,7 +493,7 @@ def build_output(selected: list[ProbeResult], previous: list[Candidate]) -> list
     for result in selected:
         output.append(
             {
-                "name": previous_names.get(result.url.lower(), result.name)[:40],
+                "name": clean_name(previous_names.get(result.url.lower(), result.name), result.url)[:40],
                 "url": result.url,
                 "isAdult": False,
             }
