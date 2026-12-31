@@ -49,6 +49,22 @@ MAX_LIST_LATENCY = 8.0
 MAX_SEARCH_LATENCY = 6.0
 SIMILARITY_DEDUPE = 0.60
 FORBIDDEN_NAME_RE = re.compile(r"丝袜|伦理|成人|色情|午夜|写真|福利|裸|性爱", re.I)
+# GitHub Actions 运行在海外网络，会误选“海外能访问、中国大陆打不开/503”的源。
+# 这里只保留已在中国大陆网络实测可用且搜索正常的主流域名；同目录镜像域名全部保留用于冗余。
+DEFAULT_ALLOWED_HOST_SUFFIXES = (
+    "guangsuapi.com",
+    "hongniuzy2.com",
+    "hhzyapi.com",
+    "huyaapi.com",
+    "jyzyapi.com",
+    "jinyingzy.com",
+    "subocj.com",
+    "ukuapi88.com",
+    "bfzy2.tv",
+    "mdzyapi.com",
+    "moduapi.cc",
+    "apibdzy.com",
+)
 CHINA_TZ = dt.timezone(dt.timedelta(hours=8))
 USER_AGENT = "LibreTV-SourceUpdater/2.0 (+https://github.com/YDisease/libretv-updates)"
 QUALITY_RE = re.compile(r"4K|2160|蓝光|1080|超清|原画|高清|HDR|HD", re.I)
@@ -136,6 +152,14 @@ def normalize_url(raw_url: Any) -> str:
         raise CandidateError("仅允许 80/443 端口")
     path = parsed.path.rstrip("/") or "/"
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc.lower(), path, "", "", ""))
+
+
+def is_china_verified_host(url: str) -> bool:
+    """只允许已在中国大陆网络实测可用的主流域名，避免海外 Runner 误选。"""
+    if os.environ.get("ALLOW_ALL_CANDIDATES", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in DEFAULT_ALLOWED_HOST_SUFFIXES)
 
 
 def validate_public_url(url: str) -> urllib.parse.ParseResult:
@@ -338,6 +362,11 @@ def collect_candidates(
             continue
         seen.add(key)
         deduped.append(candidate)
+    before_allowlist = len(deduped)
+    deduped = [candidate for candidate in deduped if is_china_verified_host(candidate.url)]
+    if not deduped:
+        warnings.append("中国大陆已验证白名单未命中任何候选，保持现有清单不变")
+    print(f"候选池白名单过滤: {before_allowlist} -> {len(deduped)}")
     return deduped, warnings
 
 
