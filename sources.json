@@ -1,22 +1,7 @@
 [
   {
-    "name": "如意资源",
-    "url": "https://cj.rycjapi.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "红牛资源",
-    "url": "https://www.hongniuzy2.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "360 资源",
-    "url": "https://360zyzz.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "金鹰资源",
-    "url": "https://jyzyapi.com/provide/vod",
+    "name": "金鹰点播",
+    "url": "https://jyzyapi.com/provide/vod/from/jinyingyun/at/json",
     "isAdult": false
   },
   {
@@ -25,23 +10,8 @@
     "isAdult": false
   },
   {
-    "name": "极速资源",
-    "url": "https://jszyapi.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
     "name": "U酷影视",
     "url": "https://api.ukuapi88.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "1080资源库",
-    "url": "https://api.1080zyku.com/inc/apijson.php",
-    "isAdult": false
-  },
-  {
-    "name": "iKun资源",
-    "url": "https://ikunzyapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
@@ -50,13 +20,13 @@
     "isAdult": false
   },
   {
-    "name": "爱奇艺",
-    "url": "https://iqiyizyapi.com/api.php/provide/vod",
+    "name": "百度资源",
+    "url": "https://api.apibdzy.com/api.php/provide/vod",
     "isAdult": false
   },
   {
-    "name": "非凡资源（备用）",
-    "url": "https://ffzy5.tv/api.php/provide/vod",
+    "name": "魔都动漫",
+    "url": "https://caiji.moduapi.cc/api.php/provide/vod",
     "isAdult": false
   }
 ]
