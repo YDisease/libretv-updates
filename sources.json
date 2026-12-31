@@ -1,12 +1,7 @@
 [
   {
-    "name": "金鹰点播",
-    "url": "https://jyzyapi.com/provide/vod/from/jinyingyun/at/json",
-    "isAdult": false
-  },
-  {
-    "name": "虎牙",
-    "url": "https://www.huyaapi.com/api.php/provide/vod",
+    "name": "魔都资源",
+    "url": "https://www.mdzyapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
@@ -15,18 +10,18 @@
     "isAdult": false
   },
   {
+    "name": "金鹰点播",
+    "url": "https://jyzyapi.com/provide/vod/from/jinyingyun/at/json",
+    "isAdult": false
+  },
+  {
+    "name": "光速资源",
+    "url": "https://api.guangsuapi.com/api.php/provide/vod",
+    "isAdult": false
+  },
+  {
     "name": "暴风资源",
     "url": "https://bfzy2.tv/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "百度资源",
-    "url": "https://api.apibdzy.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "魔都动漫",
-    "url": "https://caiji.moduapi.cc/api.php/provide/vod",
     "isAdult": false
   }
 ]
