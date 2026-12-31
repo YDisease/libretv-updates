@@ -28,21 +28,29 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
 DEFAULT_CANDIDATE_FEEDS = [
     "https://raw.githubusercontent.com/haojun19980728-prog/libretv-source-list/main/libretv-sources.json",
+    "https://gist.githubusercontent.com/Shupian0510/2d02c1377bcec7c4cbb4abdc7cee0baa/raw/libretv-33-sources.json",
 ]
-DEFAULT_LIMIT = 18
-DEFAULT_MIN_SOURCES = 8
+DEFAULT_LIMIT = 12
+DEFAULT_MIN_SOURCES = 4
 MAX_BODY_BYTES = 512 * 1024
 MAX_FEED_BYTES = 1024 * 1024
-DEFAULT_TIMEOUT = 10.0
-SEARCH_KEYWORDS = ("爱", "的")
+DEFAULT_TIMEOUT = 12.0
+# 用多个真实影片关键词验证“搜索接口真的按关键词返回相关结果”，
+# 避免列表正常但搜索被忽略/返回默认列表的源混入清单。
+SEARCH_KEYWORDS = ("爱", "哪吒", "庆余年", "流浪地球")
+MIN_SEARCH_PASSES = 3
+MAX_LIST_LATENCY = 8.0
+MAX_SEARCH_LATENCY = 6.0
+SIMILARITY_DEDUPE = 0.60
+FORBIDDEN_NAME_RE = re.compile(r"丝袜|伦理|成人|色情|午夜|写真|福利|裸|性爱", re.I)
 CHINA_TZ = dt.timezone(dt.timedelta(hours=8))
-USER_AGENT = "LibreTV-SourceUpdater/1.0 (+https://github.com/YDisease/libretv-updates)"
+USER_AGENT = "LibreTV-SourceUpdater/2.0 (+https://github.com/YDisease/libretv-updates)"
 QUALITY_RE = re.compile(r"4K|2160|蓝光|1080|超清|原画|高清|HDR|HD", re.I)
 YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 
@@ -76,6 +84,11 @@ class ProbeResult:
     in_previous: bool = False
     previous_rank: int = 9999
     fingerprint: str = ""
+    sample_names: list[str] = field(default_factory=list)
+    search_pass: int = 0
+    search_required: int = 0
+    search_quality: float = 0.0
+    search_latency: float = 0.0
     error: str = ""
 
 
@@ -233,11 +246,16 @@ def extract_sources(data: Any, source_label: str) -> list[Candidate]:
             url = normalize_url(raw_url)
         except CandidateError:
             continue
+        name = clean_name(item.get("name"), url)
+        if FORBIDDEN_NAME_RE.search(name):
+            continue
+        adult_raw = item.get("isAdult", False)
+        is_adult = adult_raw is True or str(adult_raw).strip().lower() in ("1", "true", "yes")
         out.append(
             Candidate(
-                name=clean_name(item.get("name"), url),
+                name=name,
                 url=url,
-                is_adult=bool(item.get("isAdult", False)),
+                is_adult=is_adult,
                 source=source_label,
             )
         )
@@ -355,6 +373,7 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
         https=candidate.url.startswith("https://"),
         in_previous=previous_rank is not None,
         previous_rank=previous_rank if previous_rank is not None else 9999,
+        search_required=len(SEARCH_KEYWORDS),
     )
     if candidate.is_adult:
         result.error = "候选标记为成人源，跳过"
@@ -392,41 +411,83 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
         result.fresh_ratio = fresh / len(valid_items)
         result.playable_ratio = playable / len(valid_items)
         result.quality_ratio = quality / len(valid_items)
-        names = [str(item.get("vod_name") or "").strip() for item in valid_items[:10]]
-        names = [name for name in names if name]
-        result.fingerprint = "|".join(sorted(names))
+        all_names = [str(item.get("vod_name") or "").strip() for item in valid_items]
+        all_names = [name for name in all_names if name]
+        result.sample_names = [name.lower() for name in all_names[:20]]
+        result.fingerprint = "|".join(sorted(all_names[:10]))
+        list_top_set = {name.lower() for name in all_names[:10]}
 
-        # 再验证一次真正的关键词搜索，避免“列表正常但搜不到片”的源。
-        search_count = 0
-        search_error = ""
+        # 逐个验证真实关键词搜索：必须有名称相关的结果，且不能只是把默认列表原样返回。
+        pass_count = 0
+        relevant_ratios: list[float] = []
+        search_latencies: list[float] = []
+        failures: list[str] = []
         for keyword in SEARCH_KEYWORDS:
+            search_started = time.monotonic()
             try:
                 search_data = fetch_json(
                     build_cms_url(candidate.url, ac="videolist", wd=keyword),
                     timeout=timeout,
                     attempts=2,
                 )
+                search_latencies.append(time.monotonic() - search_started)
                 search_items = search_data.get("list") if isinstance(search_data, dict) else None
-                if isinstance(search_items, list):
-                    search_count = max(search_count, len(search_items))
-                    if search_count > 0:
-                        break
+                if not isinstance(search_items, list) or not search_items:
+                    failures.append(f"{keyword}:无结果")
+                    continue
+                names = [str(item.get("vod_name") or "").strip() for item in search_items if isinstance(item, dict)]
+                names = [name for name in names if name]
+                if not names:
+                    failures.append(f"{keyword}:结果无片名")
+                    continue
+                top_names = names[:10]
+                top_set = {name.lower() for name in top_names}
+                # 搜索接口被忽略时，通常会原样返回默认列表；与列表前 10 条高度重合则判失败。
+                overlap = len(top_set & list_top_set)
+                same_as_list = len(top_names) >= 5 and overlap >= max(5, int(math.ceil(len(top_names) * 0.8)))
+                relevant = sum(1 for name in top_names if keyword in name)
+                ratio = relevant / len(top_names)
+                if same_as_list:
+                    failures.append(f"{keyword}:忽略关键词")
+                elif relevant < 1:
+                    failures.append(f"{keyword}:结果不相关")
+                else:
+                    pass_count += 1
+                    relevant_ratios.append(ratio)
             except Exception as exc:  # noqa: BLE001
-                search_error = f"{type(exc).__name__}: {str(exc)[:80]}"
-        result.search_count = search_count
-        if search_count <= 0:
-            result.error = "关键词搜索无结果" + (f"（{search_error}）" if search_error else "")
+                search_latencies.append(time.monotonic() - search_started)
+                failures.append(f"{keyword}:{type(exc).__name__}")
+        result.search_pass = pass_count
+        result.search_quality = (
+            sum(relevant_ratios) / len(SEARCH_KEYWORDS) if relevant_ratios else 0.0
+        )
+        result.search_latency = round(
+            (sum(search_latencies) / len(search_latencies)) if search_latencies else 0.0, 2
+        )
+        if pass_count < MIN_SEARCH_PASSES:
+            detail = "、".join(failures[:3])
+            result.error = f"搜索可用性不足（{pass_count}/{len(SEARCH_KEYWORDS)}" + (f"；{detail}" if detail else "") + "）"
+            return result
+        if result.latency > MAX_LIST_LATENCY:
+            result.error = f"列表响应过慢（{result.latency:.1f}s）"
+            return result
+        if result.search_latency > MAX_SEARCH_LATENCY:
+            result.error = f"搜索响应过慢（{result.search_latency:.1f}s）"
             return result
 
-        score = 30.0
-        score += 15.0 * min(1.0, search_count / 10.0)
+        pass_rate = pass_count / len(SEARCH_KEYWORDS)
+        avg_latency = max(result.latency, result.search_latency)
+        speed_score = max(0.0, 1.0 - min(avg_latency, 10.0) / 10.0)
+        catalog_score = min(1.0, math.log10(max(result.total, 10)) / 5.0)
+        score = 20.0 if pass_count == len(SEARCH_KEYWORDS) else 15.0
+        score += 20.0 * (0.5 * pass_rate + 0.5 * result.search_quality)
         score += 20.0 * result.fresh_ratio
-        score += 10.0 * min(1.0, math.log10(max(result.total, 10)) / 5.0)
-        score += 10.0 * result.playable_ratio
+        score += 15.0 * result.playable_ratio
         score += 10.0 * result.quality_ratio
-        score += 5.0 * max(0.0, 1.0 - min(result.latency, 8.0) / 8.0)
+        score += 5.0 * catalog_score
+        score += 8.0 * speed_score
         if result.https:
-            score += 1.0
+            score += 2.0
         result.score = round(min(100.0, score), 1)
         result.ok = True
         return result
@@ -448,16 +509,25 @@ def site_key(url: str) -> str:
 
 
 def best_result(group: list[ProbeResult]) -> ProbeResult:
+    # 始终以本次实测分数为主，旧清单身份只用于同分时兜底，避免“老源自动占坑”。
     return min(
         group,
         key=lambda r: (
-            r.previous_rank,
             -r.score,
+            r.previous_rank,
             not r.https,
             r.latency,
             r.name,
         ),
     )
+
+
+def sample_similarity(a: ProbeResult, b: ProbeResult) -> float:
+    sa = {name.strip().lower() for name in a.sample_names if name.strip()}
+    sb = {name.strip().lower() for name in b.sample_names if name.strip()}
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / max(1, len(sa | sb))
 
 
 def choose_sources(results: list[ProbeResult], limit: int) -> list[ProbeResult]:
@@ -475,10 +545,17 @@ def choose_sources(results: list[ProbeResult], limit: int) -> list[ProbeResult]:
         by_site.setdefault(site_key(result.url), []).append(result)
     unique = [best_result(group) for group in by_site.values()]
 
-    unique.sort(key=lambda r: (-r.score, not r.https, r.latency, r.name))
+    # 第三层：前 20 条片名高度重合的近似镜像只留分数最高的一条。
+    unique.sort(key=lambda r: (-r.score, r.previous_rank, not r.https, r.latency, r.name))
+    diverse: list[ProbeResult] = []
+    for result in unique:
+        if any(sample_similarity(result, kept) >= SIMILARITY_DEDUPE for kept in diverse):
+            continue
+        diverse.append(result)
+
     selected: list[ProbeResult] = []
     seen_names: set[str] = set()
-    for result in unique:
+    for result in diverse:
         name_key = result.name.lower()
         if name_key in seen_names:
             continue
@@ -552,14 +629,15 @@ def build_report(
         [
             "## 入选片源",
             "",
-            "| 排名 | 名称 | 评分 | 延迟 | 目录量 | 搜索命中 | 近两年占比 | 可播放率 | 画质标识 | HTTPS |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+            "| 排名 | 名称 | 评分 | 延迟 | 目录量 | 搜索通过 | 搜索相关性 | 近两年占比 | 可播放率 | 画质标识 | HTTPS |",
+            "| --- | --- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | :---: |",
         ]
     )
     for index, result in enumerate(selected, 1):
         lines.append(
             f"| {index} | {result.name} | {result.score:.1f} | {result.latency:.1f}s | "
-            f"{result.total} | {result.search_count} | {format_percent(result.fresh_ratio)} | "
+            f"{result.total} | {result.search_pass}/{result.search_required or len(SEARCH_KEYWORDS)} | "
+            f"{format_percent(result.search_quality)} | {format_percent(result.fresh_ratio)} | "
             f"{format_percent(result.playable_ratio)} | {format_percent(result.quality_ratio)} | "
             f"{'是' if result.https else '否'} |"
         )
