@@ -148,6 +148,7 @@ class ProbeResult:
     play_checked: int = 0
     play_ok: int = 0
     play_detail: str = ""
+    playback_relaxed: bool = False
     error: str = ""
 
 
@@ -458,6 +459,18 @@ def quality_label(item: dict[str, Any]) -> bool:
     return bool(QUALITY_RE.search(text))
 
 
+def relaxed_playback_enabled() -> bool:
+    """GitHub Actions 海外 Runner 访问视频 CDN 常被 403/404 地域拦截。
+
+    GitHub Actions 中自动启用保底模式：接口/搜索正常但海外无法实测播放时，
+    不直接淘汰（白名单里的域名均已在中国大陆实测可用）。
+    中国大陆本地运行默认仍严格实测播放。
+    """
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return True
+    return os.environ.get("PLAYBACK_VERIFY_MODE", "").strip().lower() in ("lenient", "relaxed")
+
+
 def extract_m3u8_urls(play_url: Any) -> list[str]:
     """从 Apple CMS 的 vod_play_url 中提取直链 .m3u8（排除网页地址）。"""
     text = html.unescape(str(play_url or ""))
@@ -665,9 +678,16 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
         if play_checked == 0:
             result.error = "未找到直链 m3u8 播放地址"
             return result
+        play_ratio_for_score = result.playable_ratio
         if play_ok == 0 or result.playable_ratio < MIN_PLAYABLE_RATIO:
-            result.error = f"播放地址实测不可用（{play_ok}/{play_checked}；{play_detail}）"
-            return result
+            if relaxed_playback_enabled():
+                # 接口与搜索都通过；海外 Runner 的 CDN 403/404 多为地域限制，按中性分处理。
+                result.playback_relaxed = True
+                result.play_detail = (play_detail + "；海外播放检测受限，按保底通过")[:300]
+                play_ratio_for_score = max(result.playable_ratio, 0.6)
+            else:
+                result.error = f"播放地址实测不可用（{play_ok}/{play_checked}；{play_detail}）"
+                return result
 
         pass_rate = pass_count / len(SEARCH_KEYWORDS)
         avg_latency = max(result.latency, result.search_latency)
@@ -676,7 +696,7 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
         score = 12.0 if pass_count == len(SEARCH_KEYWORDS) else 9.0
         score += 18.0 * (0.5 * pass_rate + 0.5 * result.search_quality)
         score += 15.0 * result.fresh_ratio
-        score += 25.0 * result.playable_ratio
+        score += 25.0 * play_ratio_for_score
         score += 10.0 * result.quality_ratio
         score += 5.0 * catalog_score
         score += 10.0 * speed_score
