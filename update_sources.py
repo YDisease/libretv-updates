@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import html
 import ipaddress
 import json
 import math
@@ -35,9 +36,15 @@ from typing import Any, Iterable
 DEFAULT_CANDIDATE_FEEDS = [
     "https://raw.githubusercontent.com/haojun19980728-prog/libretv-source-list/main/libretv-sources.json",
     "https://gist.githubusercontent.com/Shupian0510/2d02c1377bcec7c4cbb4abdc7cee0baa/raw/libretv-33-sources.json",
+    "https://raw.githubusercontent.com/89170943hk/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/ppza2/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/BlinkMMM/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/glg0755/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/notoccupy2023-design/pingu-libretv-sources/main/libretv-sources.json",
+    "https://raw.githubusercontent.com/leekale/libretv-sources/main/libretv-sources.json",
 ]
-DEFAULT_LIMIT = 12
-DEFAULT_MIN_SOURCES = 4
+DEFAULT_LIMIT = 16
+DEFAULT_MIN_SOURCES = 8
 MAX_BODY_BYTES = 512 * 1024
 MAX_FEED_BYTES = 1024 * 1024
 DEFAULT_TIMEOUT = 12.0
@@ -49,6 +56,21 @@ MAX_LIST_LATENCY = 8.0
 MAX_SEARCH_LATENCY = 6.0
 SIMILARITY_DEDUPE = 0.60
 FORBIDDEN_NAME_RE = re.compile(r"丝袜|伦理|成人|色情|午夜|写真|福利|裸|性爱", re.I)
+# 上游候选里有些站点 isAdult 标成 false，但列表/搜索实际混入成人内容；
+# 探测时直接扫描样本片名，命中即淘汰，同时封禁已确认的域名。
+ADULT_CONTENT_RE = re.compile(
+    r"少萝|少蘿|嫩妹|做爱|做愛|狂操|大屌|肉棒|性欲|性慾|娇喘|嬌喘|无套|無套|内射|內射|"
+    r"中出|迷奸|迷姦|强奸|強姦|輪流被|轮流被|約砲|约炮|國產AV|国产AV|AV女|成人视频|成人視頻|"
+    r"色情|情色|亂倫|乱伦|調教|调教|偷拍|三级片|三級片|エロ|痴汉|痴漢|高潮喷|高潮噴|潮喷|潮噴|"
+    r"自慰|口交|肛交|爆乳|巨乳|黑丝|黑絲|porn|xvideos|a片",
+    re.I,
+)
+BLOCKED_HOST_SUFFIXES = (
+    "heiapi.cc",
+    "ddapi.cc",
+    "fqzy.me",
+    "155api.com",
+)
 # GitHub Actions 运行在海外网络，会误选“海外能访问、中国大陆打不开/503”的源。
 # 这里只保留已在中国大陆网络实测可用且搜索正常的主流域名；同目录镜像域名全部保留用于冗余。
 DEFAULT_ALLOWED_HOST_SUFFIXES = (
@@ -64,7 +86,25 @@ DEFAULT_ALLOWED_HOST_SUFFIXES = (
     "mdzyapi.com",
     "moduapi.cc",
     "apibdzy.com",
+    "changzhang.tv",
+    "yhzy.cc",
+    "mujiziyuan01.com",
+    "mujiziyuan00.com",
+    "mujiziyuan.com",
+    "taopianapi.com",
+    "360zyzz.com",
+    "caiji.jjzyapi.com",
+    "juliang.live",
+    "dzzyapi.com",
+    "xkykmovie.com",
+    "huyazy.net",
+    "jisuziyuan.com",
+    "haohuazy.com",
+    "lzizy8.com",
 )
+MIN_PLAYABLE_RATIO = 0.5
+PLAYBACK_SAMPLE_SIZE = 3
+PLAYBACK_TIMEOUT = 8.0
 CHINA_TZ = dt.timezone(dt.timedelta(hours=8))
 USER_AGENT = "LibreTV-SourceUpdater/2.0 (+https://github.com/YDisease/libretv-updates)"
 QUALITY_RE = re.compile(r"4K|2160|蓝光|1080|超清|原画|高清|HDR|HD", re.I)
@@ -105,6 +145,9 @@ class ProbeResult:
     search_required: int = 0
     search_quality: float = 0.0
     search_latency: float = 0.0
+    play_checked: int = 0
+    play_ok: int = 0
+    play_detail: str = ""
     error: str = ""
 
 
@@ -119,6 +162,11 @@ def now_china() -> dt.datetime:
 
 def clean_name(raw_name: Any, url: str) -> str:
     name = str(raw_name or "").strip()
+    # 公开订阅常在名称前拼“81分|1039ms|HTTPS|画质未知] ”或“🎬”等前缀，展示时去掉。
+    name = re.sub(r"^\d+\s*分\s*\|[^\]]*\]\s*", "", name)
+    name = re.sub(r"^\[[^\]]*\]\s*", "", name)
+    name = re.sub(r"\[[^\]]*(?:直连|重复|备用|镜像|推荐)[^\]]*\]", "", name)
+    name = re.sub(r"[🎬🎥📺🔞✦★☆]", "", name)
     name = re.sub(r"^[^\w\u4e00-\u9fff]+", "", name)
     name = re.sub(r"\s+", " ", name).strip(" -_")
     if not name:
@@ -154,21 +202,28 @@ def normalize_url(raw_url: Any) -> str:
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc.lower(), path, "", "", ""))
 
 
+def is_blocked_host(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in BLOCKED_HOST_SUFFIXES)
+
+
 def is_china_verified_host(url: str) -> bool:
     """只允许已在中国大陆网络实测可用的主流域名，避免海外 Runner 误选。"""
+    if is_blocked_host(url):
+        return False
     if os.environ.get("ALLOW_ALL_CANDIDATES", "").strip().lower() in ("1", "true", "yes"):
         return True
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     return any(host == suffix or host.endswith("." + suffix) for suffix in DEFAULT_ALLOWED_HOST_SUFFIXES)
 
 
-def validate_public_url(url: str) -> urllib.parse.ParseResult:
+def validate_public_url(url: str, allow_any_port: bool = False) -> urllib.parse.ParseResult:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise CandidateError("非法的 http/https URL")
     if parsed.username or parsed.password:
         raise CandidateError("URL 不允许包含账号密码")
-    if parsed.port is not None and parsed.port not in (80, 443):
+    if not allow_any_port and parsed.port is not None and parsed.port not in (80, 443):
         raise CandidateError("仅允许 80/443 端口")
     host = parsed.hostname.lower()
     if host == "localhost" or host.endswith(".local"):
@@ -204,8 +259,14 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, absolute)
 
 
-def http_get_bytes(url: str, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = MAX_BODY_BYTES) -> tuple[bytes, str]:
-    validate_public_url(url)
+def http_get_bytes(
+    url: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    max_bytes: int = MAX_BODY_BYTES,
+    allow_truncate: bool = False,
+    allow_any_port: bool = False,
+) -> tuple[bytes, str]:
+    validate_public_url(url, allow_any_port=allow_any_port)
     request = urllib.request.Request(
         url,
         headers={
@@ -216,12 +277,14 @@ def http_get_bytes(url: str, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = 
     opener = urllib.request.build_opener(SafeRedirectHandler())
     with opener.open(request, timeout=timeout) as response:
         final_url = response.geturl()
-        validate_public_url(final_url)
+        validate_public_url(final_url, allow_any_port=allow_any_port)
         if response.status < 200 or response.status >= 300:
             raise OSError(f"HTTP {response.status}")
         body = response.read(max_bytes + 1)
         if len(body) > max_bytes:
-            raise OSError("响应体过大")
+            if not allow_truncate:
+                raise OSError("响应体过大")
+            body = body[:max_bytes]
         return body, final_url
 
 
@@ -395,6 +458,95 @@ def quality_label(item: dict[str, Any]) -> bool:
     return bool(QUALITY_RE.search(text))
 
 
+def extract_m3u8_urls(play_url: Any) -> list[str]:
+    """从 Apple CMS 的 vod_play_url 中提取直链 .m3u8（排除网页地址）。"""
+    text = html.unescape(str(play_url or ""))
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"https?://[^\s$#\"'<>]*?\.m3u8(?:\?[^\s$#\"'<>]*)?", text, re.I):
+        url = match.group(0).strip().rstrip(".,;)")
+        key = url.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        urls.append(url)
+    return urls
+
+
+def verify_m3u8_url(url: str, timeout: float = PLAYBACK_TIMEOUT) -> tuple[bool, str]:
+    """实际请求 m3u8，确认返回的是 HLS 清单；主清单还会再拉取一个子清单验证。"""
+    if is_blocked_host(url):
+        return False, "域名已禁用"
+    try:
+        # 播放清单可能很长（几百 KB），只截取前 128KB 检查 #EXTM3U 即可；
+        # 播放直链允许非标准端口（不少采集站 CDN 用 43333 等端口）。
+        body, _ = http_get_bytes(
+            url,
+            timeout=timeout,
+            max_bytes=128 * 1024,
+            allow_truncate=True,
+            allow_any_port=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}:{str(exc)[:60]}"
+    text = body.decode("utf-8-sig", "ignore")
+    stripped = text.lstrip()
+    if "#EXTM3U" not in stripped[:512] and "#EXTINF" not in stripped[:4096]:
+        return False, "返回内容不是 m3u8"
+    variants: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ".m3u8" in line.lower():
+            variant = urllib.parse.urljoin(url, line)
+            if not is_blocked_host(variant):
+                variants.append(variant)
+    if variants:
+        try:
+            variant_body, _ = http_get_bytes(
+                variants[0],
+                timeout=timeout,
+                max_bytes=128 * 1024,
+                allow_truncate=True,
+                allow_any_port=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, f"子清单失败:{type(exc).__name__}"
+        variant_text = variant_body.decode("utf-8-sig", "ignore").lstrip()
+        if "#EXTM3U" not in variant_text[:512] and "#EXTINF" not in variant_text[:4096]:
+            return False, "子清单不是 m3u8"
+        return True, "master+variant"
+    return True, "media"
+
+
+def probe_playback(items: list[dict[str, Any]]) -> tuple[int, int, str]:
+    """抽样请求前几条影片的 m3u8，返回 (成功数, 抽样数, 明细)。"""
+    targets: list[str] = []
+    seen: set[str] = set()
+    for item in items[:12]:
+        urls = extract_m3u8_urls(item.get("vod_play_url"))
+        if not urls:
+            continue
+        url = urls[0]
+        if url.lower() in seen:
+            continue
+        seen.add(url.lower())
+        targets.append(url)
+        if len(targets) >= PLAYBACK_SAMPLE_SIZE:
+            break
+    if not targets:
+        return 0, 0, "未找到直链 m3u8"
+    ok = 0
+    details: list[str] = []
+    for url in targets:
+        passed, detail = verify_m3u8_url(url, timeout=PLAYBACK_TIMEOUT)
+        if passed:
+            ok += 1
+        details.append(("OK:" if passed else "FAIL:") + detail)
+    return ok, len(targets), "; ".join(details)
+
+
 def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None) -> ProbeResult:
     result = ProbeResult(
         name=candidate.name,
@@ -409,7 +561,7 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
         return result
     started = time.monotonic()
     try:
-        list_data = fetch_json(build_cms_url(candidate.url, ac="videolist", pg=1), timeout=timeout, attempts=2)
+        list_data = fetch_json(build_cms_url(candidate.url, ac="videolist", pg=1), timeout=timeout, attempts=3)
         result.latency = round(time.monotonic() - started, 2)
         items = list_data.get("list") if isinstance(list_data, dict) else None
         if not isinstance(items, list) or len(items) < 5:
@@ -423,28 +575,28 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
 
         current_year = now_china().year
         fresh = 0
-        playable = 0
         quality = 0
         for item in valid_items:
             year = item_year(item)
             if year in (current_year, current_year - 1):
                 fresh += 1
-            play_url = str(item.get("vod_play_url") or "")
-            if "http://" in play_url or "https://" in play_url or ".m3u8" in play_url:
-                playable += 1
             if quality_label(item):
                 quality += 1
 
         result.listed = len(valid_items)
         result.total = parse_int(list_data.get("total")) or len(valid_items)
         result.fresh_ratio = fresh / len(valid_items)
-        result.playable_ratio = playable / len(valid_items)
         result.quality_ratio = quality / len(valid_items)
         all_names = [str(item.get("vod_name") or "").strip() for item in valid_items]
         all_names = [name for name in all_names if name]
         result.sample_names = [name.lower() for name in all_names[:20]]
         result.fingerprint = "|".join(sorted(all_names[:10]))
         list_top_set = {name.lower() for name in all_names[:10]}
+
+        adult_samples = [name for name in all_names[:20] if ADULT_CONTENT_RE.search(name)]
+        if adult_samples:
+            result.error = f"疑似成人内容（{adult_samples[0][:24]}），跳过"
+            return result
 
         # 逐个验证真实关键词搜索：必须有名称相关的结果，且不能只是把默认列表原样返回。
         pass_count = 0
@@ -457,7 +609,7 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
                 search_data = fetch_json(
                     build_cms_url(candidate.url, ac="videolist", wd=keyword),
                     timeout=timeout,
-                    attempts=2,
+                    attempts=3,
                 )
                 search_latencies.append(time.monotonic() - search_started)
                 search_items = search_data.get("list") if isinstance(search_data, dict) else None
@@ -504,19 +656,32 @@ def probe_source(candidate: Candidate, timeout: float, previous_rank: int | None
             result.error = f"搜索响应过慢（{result.search_latency:.1f}s）"
             return result
 
+        # 真实验证播放地址：网页播放页/空地址/失效 m3u8 都不算可播放。
+        play_ok, play_checked, play_detail = probe_playback(valid_items)
+        result.play_checked = play_checked
+        result.play_ok = play_ok
+        result.play_detail = play_detail
+        result.playable_ratio = (play_ok / play_checked) if play_checked else 0.0
+        if play_checked == 0:
+            result.error = "未找到直链 m3u8 播放地址"
+            return result
+        if play_ok == 0 or result.playable_ratio < MIN_PLAYABLE_RATIO:
+            result.error = f"播放地址实测不可用（{play_ok}/{play_checked}；{play_detail}）"
+            return result
+
         pass_rate = pass_count / len(SEARCH_KEYWORDS)
         avg_latency = max(result.latency, result.search_latency)
         speed_score = max(0.0, 1.0 - min(avg_latency, 10.0) / 10.0)
         catalog_score = min(1.0, math.log10(max(result.total, 10)) / 5.0)
-        score = 20.0 if pass_count == len(SEARCH_KEYWORDS) else 15.0
-        score += 20.0 * (0.5 * pass_rate + 0.5 * result.search_quality)
-        score += 20.0 * result.fresh_ratio
-        score += 15.0 * result.playable_ratio
+        score = 12.0 if pass_count == len(SEARCH_KEYWORDS) else 9.0
+        score += 18.0 * (0.5 * pass_rate + 0.5 * result.search_quality)
+        score += 15.0 * result.fresh_ratio
+        score += 25.0 * result.playable_ratio
         score += 10.0 * result.quality_ratio
         score += 5.0 * catalog_score
-        score += 8.0 * speed_score
+        score += 10.0 * speed_score
         if result.https:
-            score += 2.0
+            score += 5.0
         result.score = round(min(100.0, score), 1)
         result.ok = True
         return result
@@ -658,7 +823,7 @@ def build_report(
         [
             "## 入选片源",
             "",
-            "| 排名 | 名称 | 评分 | 延迟 | 目录量 | 搜索通过 | 搜索相关性 | 近两年占比 | 可播放率 | 画质标识 | HTTPS |",
+            "| 排名 | 名称 | 评分 | 延迟 | 目录量 | 搜索通过 | 搜索相关性 | 近两年占比 | 实测播放率 | 画质标识 | HTTPS |",
             "| --- | --- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | :---: |",
         ]
     )
@@ -667,7 +832,7 @@ def build_report(
             f"| {index} | {result.name} | {result.score:.1f} | {result.latency:.1f}s | "
             f"{result.total} | {result.search_pass}/{result.search_required or len(SEARCH_KEYWORDS)} | "
             f"{format_percent(result.search_quality)} | {format_percent(result.fresh_ratio)} | "
-            f"{format_percent(result.playable_ratio)} | {format_percent(result.quality_ratio)} | "
+            f"{format_percent(result.playable_ratio)}（{result.play_ok}/{result.play_checked}） | {format_percent(result.quality_ratio)} | "
             f"{'是' if result.https else '否'} |"
         )
 
@@ -698,7 +863,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--json-report", default="reports/source-report.json", help="JSON 报告")
     parser.add_argument("--limit", type=int, default=int(os.environ.get("MAX_SOURCES", DEFAULT_LIMIT)))
     parser.add_argument("--min-sources", type=int, default=int(os.environ.get("MIN_SOURCES", DEFAULT_MIN_SOURCES)))
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     return parser.parse_args()
 
