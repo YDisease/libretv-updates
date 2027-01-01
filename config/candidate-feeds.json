@@ -1,0 +1,32 @@
+{
+  "candidate_feeds": [
+    "https://raw.githubusercontent.com/haojun19980728-prog/libretv-source-list/main/libretv-sources.json",
+    "https://gist.githubusercontent.com/Shupian0510/2d02c1377bcec7c4cbb4abdc7cee0baa/raw/libretv-33-sources.json",
+    "https://raw.githubusercontent.com/89170943hk/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/ppza2/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/BlinkMMM/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/glg0755/libretv-sources/main/sources.json",
+    "https://raw.githubusercontent.com/notoccupy2023-design/pingu-libretv-sources/main/libretv-sources.json",
+    "https://raw.githubusercontent.com/leekale/libretv-sources/main/libretv-sources.json"
+  ],
+  "manual_sources": [
+    {"name": "ITV07资源", "url": "https://api.changzhang.tv/api.php/provide/vod", "isAdult": false},
+    {"name": "樱花资源", "url": "https://yhzy.cc/api.php/provide/vod", "isAdult": false},
+    {"name": "母鸡资源", "url": "https://mujiziyuan01.com/api.php/provide/vod", "isAdult": false},
+    {"name": "魔都动漫", "url": "https://caiji.moduapi.cc/api.php/provide/vod", "isAdult": false},
+    {"name": "量子资源", "url": "https://lzizy8.com/api.php/provide/vod", "isAdult": false},
+    {"name": "金鹰资源", "url": "https://jyzyapi.com/provide/vod/from/jinyingm3u8", "isAdult": false},
+    {"name": "U酷影视", "url": "https://api.ukuapi88.com/api.php/provide/vod", "isAdult": false},
+    {"name": "淘片资源", "url": "https://taopianapi.com/cjapi/mc10/vod/json.html", "isAdult": false},
+    {"name": "暴风资源", "url": "https://bfzy2.tv/api.php/provide/vod", "isAdult": false},
+    {"name": "360资源", "url": "https://360zyzz.com/api.php/provide/vod", "isAdult": false},
+    {"name": "百度资源", "url": "https://api.apibdzy.com/api.php/provide/vod", "isAdult": false},
+    {"name": "久久资源", "url": "https://caiji.jjzyapi.com/api.php/provide/vod", "isAdult": false},
+    {"name": "巨量资源", "url": "https://api.juliang.live/api/provide/vod", "isAdult": false},
+    {"name": "大众资源", "url": "https://cdn.dzzyapi.com/api.php/provide/vod", "isAdult": false},
+    {"name": "星光4K", "url": "https://xkykmovie.com/api/maccms", "isAdult": false},
+    {"name": "U酷影视", "url": "https://api.ukuapi88.com/api.php/provide/vod/from/ukm3u8", "isAdult": false},
+    {"name": "魔都资源", "url": "https://mdzyapi.com/api.php/provide/vod", "isAdult": false},
+    {"name": "母鸡资源", "url": "https://mujiziyuan.com/api.php/provide/vod", "isAdult": false}
+  ]
+}
