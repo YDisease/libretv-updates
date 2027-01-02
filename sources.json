@@ -1,7 +1,12 @@
 [
   {
-    "name": "魔都动漫",
-    "url": "https://caiji.moduapi.cc/api.php/provide/vod",
+    "name": "ITV07资源",
+    "url": "https://api.changzhang.tv/api.php/provide/vod",
+    "isAdult": false
+  },
+  {
+    "name": "樱花资源",
+    "url": "https://yhzy.cc/api.php/provide/vod",
     "isAdult": false
   },
   {
@@ -15,38 +20,18 @@
     "isAdult": false
   },
   {
-    "name": "母鸡资源",
-    "url": "https://mujiziyuan00.com/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "ITV07资源",
-    "url": "https://api.changzhang.tv/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "樱花资源",
-    "url": "https://yhzy.cc/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
-    "name": "金鹰资源",
-    "url": "https://jyzyapi.com/provide/vod/from/jinyingm3u8",
-    "isAdult": false
-  },
-  {
-    "name": "暴风资源",
-    "url": "https://bfzy2.tv/api.php/provide/vod",
-    "isAdult": false
-  },
-  {
     "name": "360资源",
     "url": "https://360zyzz.com/api.php/provide/vod",
     "isAdult": false
   },
   {
-    "name": "虎牙",
-    "url": "https://www.huyaapi.com/api.php/provide/vod",
+    "name": "母鸡资源",
+    "url": "https://mujiziyuan00.com/api.php/provide/vod",
+    "isAdult": false
+  },
+  {
+    "name": "久久资源",
+    "url": "https://caiji.jjzyapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
@@ -55,8 +40,13 @@
     "isAdult": false
   },
   {
-    "name": "百度资源",
-    "url": "https://api.apibdzy.com/api.php/provide/vod",
+    "name": "U酷影视",
+    "url": "https://api.ukuapi88.com/api.php/provide/vod/from/ukm3u8",
+    "isAdult": false
+  },
+  {
+    "name": "虎牙",
+    "url": "https://www.huyaapi.com/api.php/provide/vod",
     "isAdult": false
   },
   {
@@ -65,18 +55,23 @@
     "isAdult": false
   },
   {
-    "name": "U酷影视",
-    "url": "https://api.ukuapi88.com/api.php/provide/vod/from/ukm3u8",
+    "name": "暴风资源",
+    "url": "https://bfzy2.tv/api.php/provide/vod",
     "isAdult": false
   },
   {
-    "name": "速播资源",
-    "url": "https://subocj.com/api.php/provide/vod",
+    "name": "巨量资源",
+    "url": "https://api.juliang.live/api/provide/vod",
     "isAdult": false
   },
   {
     "name": "大众资源",
     "url": "https://cdn.dzzyapi.com/api.php/provide/vod",
+    "isAdult": false
+  },
+  {
+    "name": "极速┃二号",
+    "url": "http://www.jisuziyuan.com/api.php/provide/vod",
     "isAdult": false
   }
 ]
